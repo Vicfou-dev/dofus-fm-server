@@ -1,0 +1,225 @@
+name: Release
+run-name: "Release v${{ inputs.version }}${{ inputs.dry_run && ' (test)' || '' }}"
+
+# Lancement manuel uniquement : Actions → « Release » → Run workflow.
+#
+# Tourne ICI, dans le dépôt public, parce que les dépôts publics ont des
+# minutes GitHub Actions gratuites, macOS compris. Le code reste dans le dépôt
+# privé Vicfou-dev/dofus-fm : il est récupéré avec une clé de déploiement en
+# lecture seule (secret CODE_DEPLOY_KEY).
+#
+# LES LOGS SONT PUBLICS : ne jamais afficher un secret, ni l'environnement.
+# Les clés R2 passent par les secrets du dépôt, jamais en clair dans ce fichier.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (ex: 1.6.8.24) — changelog lu depuis NEXT_RELEASE.json"
+        required: true
+      ref:
+        description: "Branche ou commit de Vicfou-dev/dofus-fm à construire"
+        required: false
+        default: master
+      notify_discord:
+        description: "Notifier Discord de la release"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Construire et tester SANS publier (pour lire les traces)"
+        required: false
+        type: boolean
+        default: false
+
+# Seuls les collaborateurs peuvent lancer un workflow manuel ; rien ne tourne
+# sur les pull requests.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.version }}
+  cancel-in-progress: true
+
+jobs:
+  build-mac:
+    name: Build macOS
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Vicfou-dev/dofus-fm
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.CODE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install backend deps
+        run: |
+          cd backend
+          python -m venv venv
+          source venv/bin/activate
+          pip install -r requirements.txt
+
+      - name: Build & Package macOS
+        run: |
+          cd backend
+          source venv/bin/activate
+          cd ..
+          python release.py --skip-upload --skip-notify --version="${{ inputs.version }}"
+
+      - name: Smoke test macOS
+        run: ./backend/dist/DofusFM-Server.app/Contents/MacOS/DofusFM-Server --selftest
+
+      - name: Launch logs macOS
+        run: python backend/launch_check.py ./backend/dist/DofusFM-Server.app/Contents/MacOS/DofusFM-Server
+
+      - name: Upload macOS pkg
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-pkg
+          path: installer/DofusFM-Server.pkg
+          retention-days: 3
+
+  # Mac Intel : build retiré (trop long sur les runners Intel, pour un public
+  # marginal). Sans .pkg Intel, l'étape « Update version.json » retire le lien
+  # Intel : les clients Intel restent sur leur version.
+
+  build-win:
+    name: Build Windows
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Vicfou-dev/dofus-fm
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.CODE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install backend deps
+        run: |
+          cd backend
+          python -m venv venv
+          venv\Scripts\activate
+          pip install -r requirements.txt
+
+      - name: Build & Package Windows
+        run: |
+          cd backend
+          venv\Scripts\activate
+          cd ..
+          python release.py --skip-upload --skip-notify --version="${{ inputs.version }}"
+
+      - name: Smoke test Windows
+        run: .\backend\dist\DofusFM-Server\DofusFM-Server.exe --selftest
+
+      - name: Launch logs Windows
+        run: python backend\launch_check.py .\backend\dist\DofusFM-Server\DofusFM-Server.exe
+
+      - name: Upload Windows exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-exe
+          path: installer/DofusFM_Setup_v${{ inputs.version }}.exe
+          retention-days: 3
+
+  upload:
+    name: Upload to R2
+    needs: [build-mac, build-win]
+    runs-on: ubuntu-latest
+    if: success() && !inputs.dry_run
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: Vicfou-dev/dofus-fm
+          ref: ${{ inputs.ref }}
+          ssh-key: ${{ secrets.CODE_DEPLOY_KEY }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install boto3
+        run: pip install boto3
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: installer
+
+      - name: Move artifacts
+        run: |
+          mv installer/mac-pkg/DofusFM-Server.pkg installer/DofusFM-Server.pkg
+          mv "installer/win-exe/DofusFM_Setup_v${{ inputs.version }}.exe" installer/DofusFM_Setup.exe
+          if [ -f installer/mac-intel-pkg/DofusFM-Server.pkg ]; then
+            mv installer/mac-intel-pkg/DofusFM-Server.pkg installer/DofusFM-Server-intel.pkg
+          fi
+
+      - name: Update version.json
+        run: |
+          python release.py --skip-build --skip-installer --skip-upload --skip-notify --version="${{ inputs.version }}"
+          if [ ! -f installer/DofusFM-Server-intel.pkg ]; then
+            python - <<'EOF'
+          import json
+          data = json.load(open("version.json", encoding="utf-8"))
+          data.pop("download_url_mac_intel", None)
+          json.dump(data, open("version.json", "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+          print("⚠️ Pas de build Mac Intel : lien retiré de version.json")
+          EOF
+          fi
+
+      - name: Notify Discord
+        if: ${{ inputs.notify_discord }}
+        run: python release.py --notify-only --version="${{ inputs.version }}"
+
+      - name: Upload to R2
+        env:
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          python - <<'EOF'
+          import os
+          import boto3
+          from botocore.config import Config
+
+          s3 = boto3.client(
+              "s3",
+              endpoint_url=os.environ["R2_ENDPOINT"],
+              aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
+              aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
+              config=Config(signature_version="s3v4"),
+          )
+          bucket = "dofus-fm"
+
+          for local, key, ctype in [
+              ("installer/DofusFM-Server.pkg",       "DofusFM-Server.pkg",       "application/x-newton-compatible-pkg"),
+              ("installer/DofusFM-Server-intel.pkg", "DofusFM-Server-intel.pkg", "application/x-newton-compatible-pkg"),
+              ("installer/DofusFM_Setup.exe",        "DofusFM_Setup.exe",        "application/x-msdownload"),
+              ("version.json",                       "version.json",             "application/json"),
+          ]:
+              if not os.path.exists(local):
+                  print(f"⚠️ {local} absent, non publié")
+                  continue
+              with open(local, "rb") as f:
+                  s3.put_object(Bucket=bucket, Key=key, Body=f, ContentType=ctype)
+              print(f"✅ Uploaded {key}")
+          EOF
